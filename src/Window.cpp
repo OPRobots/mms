@@ -102,6 +102,7 @@ Window::Window(QWidget *parent)
       m_movement(Movement::NONE), m_doomedToCrash(false),
       m_halfStepsToMoveForward(0), m_movementProgress(0.0),
       m_movementStepSize(0.0), m_speedSlider(new QSlider(Qt::Horizontal)),
+      m_instantMode(false), m_instantButton(new QPushButton("▷")),
 
       // Video
       m_recordRunButton(new QPushButton("Record Run")),
@@ -205,6 +206,24 @@ Window::Window(QWidget *parent)
   speedLayout->addWidget(turtle);
   speedLayout->addWidget(m_speedSlider);
   speedLayout->addWidget(rabbit);
+  // Instant mode button (to the right of rabbit)
+  m_instantButton->setCheckable(true);
+  int instantSize = m_instantButton->sizeHint().height();
+  m_instantButton->setFixedSize(instantSize, instantSize);
+  m_instantButton->setToolTip("Instant Mode");
+  speedLayout->addWidget(m_instantButton);
+  connect(m_instantButton, &QPushButton::clicked, this, [this]() {
+    m_instantMode = m_instantButton->isChecked();
+    if (m_instantMode) {
+      m_instantButton->setText("▶");
+      m_instantButton->setStyleSheet("color: blue;");
+      m_instantButton->setToolTip("Instant Mode (ON)");
+    } else {
+      m_instantButton->setText("▷");
+      m_instantButton->setStyleSheet("color: black;");
+      m_instantButton->setToolTip("Instant Mode");
+    }
+  });
   controlsLayout->addLayout(speedLayout, 1, 2, 1, 2);
   m_speedSlider->setRange(0, SPEED_SLIDER_MAX);
   m_speedSlider->setValue(SPEED_SLIDER_DEFAULT);
@@ -327,14 +346,17 @@ Window::Window(QWidget *parent)
   // Start the graphics loop
   double secondsPerFrame = 1.0 / 60;
   QTimer *mapTimer = new QTimer();
-  connect(mapTimer, &QTimer::timeout, this, [=]() {
+  connect(mapTimer, &QTimer::timeout, this, [this, secondsPerFrame]() {
     // Hack to prevent file dialog from locking up...
     static double then = SimUtilities::getHighResTimestamp();
     double now = SimUtilities::getHighResTimestamp();
     if (now - then < secondsPerFrame) {
       return;
     }
-    m_map->update();
+    // Skip rendering in instant mode while running
+    if (!m_instantMode || m_runProcess == nullptr) {
+      m_map->update();
+    }
     if (m_pendingFrameSave) {
       saveFrame();
       m_pendingFrameSave = false;
@@ -710,14 +732,13 @@ void Window::startRun() {
   });
 
   // Process commands from stdout
-  connect(process, &QProcess::readyReadStandardOutput, this, [=]() {
-    QString output = process->readAllStandardOutput();
+  connect(process, &QProcess::readyReadStandardOutput, this, [this]() {
+    if (m_runProcess == nullptr) return;
+    QString output = m_runProcess->readAllStandardOutput();
     QStringList commands = processText(output, &m_commandBuffer);
-    for (QString command : commands) {
+    for (const QString &command : commands) {
       bool success = dispatchCommand(command);
       if (!success) {
-        // Display invalid commands to the user, but only change the active tab
-        // on the first error (else this can become annoying)
         if (m_simOutput->document()->isEmpty()) {
           m_mouseAlgoOutputTabWidget->setCurrentWidget(m_simOutput);
         }
@@ -817,6 +838,9 @@ void Window::onRunExit(int exitCode, QProcess::ExitStatus exitStatus) {
   // Stop consuming queued commands
   m_commandQueueTimer->stop();
   m_commandQueue.clear();
+
+  // Force final render (especially important for instant mode)
+  m_map->update();
 }
 
 void Window::removeMouseFromMaze() {
@@ -1226,11 +1250,26 @@ QString Window::executeCommand(QString command) {
 }
 
 void Window::processQueuedCommands() {
-  m_pendingFrameSave = true;
-  while (!m_commandQueue.isEmpty() && !m_isPaused) {
+  // Safety check
+  if (m_runProcess == nullptr) {
+    return;
+  }
+
+  // Skip frame save in instant mode to reduce overhead
+  if (!m_instantMode) {
+    m_pendingFrameSave = true;
+  }
+
+  // Process all commands in the queue
+  while (!m_commandQueue.isEmpty() && !m_isPaused && m_runProcess != nullptr) {
     QString response = "";
     if (isMoving()) {
-      updateMouseProgress(m_movementStepSize);
+      double progress = m_movementStepSize;
+      if (m_instantMode) {
+        // Complete movement instantly
+        progress = progressRequired(m_movement) - m_movementProgress;
+      }
+      updateMouseProgress(progress);
       if (!isMoving()) {
         if (m_doomedToCrash) {
           response = CRASH;
@@ -1240,23 +1279,34 @@ void Window::processQueuedCommands() {
       }
     } else {
       response = executeCommand(m_commandQueue.head());
+      // In instant mode, if a movement was just started, complete it immediately
+      if (response.isEmpty() && m_instantMode && isMoving()) {
+        double progress = progressRequired(m_movement) - m_movementProgress;
+        updateMouseProgress(progress);
+        if (!isMoving()) {
+          response = m_doomedToCrash ? CRASH : ACK;
+        }
+      }
     }
     if (!response.isEmpty()) {
       if (response == INVALID) {
-        // Display invalid commands to the user, but only change the active tab
-        // on the first error (else this can become annoying)
         if (m_simOutput->document()->isEmpty()) {
           m_mouseAlgoOutputTabWidget->setCurrentWidget(m_simOutput);
         }
         m_simOutput->appendPlainText(
             QString("Invalid command: " + m_commandQueue.head()));
-      } else {
+      } else if (m_runProcess != nullptr) {
         m_runProcess->write((response + "\n").toStdString().c_str());
       }
       m_commandQueue.dequeue();
     } else {
-      scheduleMouseProgressUpdate();
-      break;
+      // Movement in progress, need to wait
+      if (m_instantMode) {
+        m_commandQueueTimer->start(0);
+      } else {
+        scheduleMouseProgressUpdate();
+      }
+      return;
     }
   }
 }
@@ -1395,6 +1445,13 @@ void Window::scheduleMouseProgressUpdate() {
   double required = progressRequired(m_movement);
   double progressRemaining = required - m_movementProgress;
   ASSERT_LT(0.0, progressRemaining);
+
+  // Instant mode: complete movement immediately
+  if (m_instantMode) {
+    m_movementStepSize = progressRemaining;
+    m_commandQueueTimer->start(0);
+    return;
+  }
 
   // Calculate progressPerSecond for non-linear slider
   double value = static_cast<double>(m_speedSlider->value());

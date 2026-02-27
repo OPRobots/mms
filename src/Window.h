@@ -196,6 +196,8 @@ private:
   double m_movementProgress;
   double m_movementStepSize;
   QSlider *m_speedSlider;
+  bool m_instantMode;
+  QPushButton *m_instantButton;
 
   double progressRequired(Movement movement);
   void updateMouseProgress(double progress);
